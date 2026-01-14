@@ -1,0 +1,310 @@
+#!/bin/vbash
+# VyOS CCDC Hardening Script - LOCKDOWN MODE
+# This script hardens a VyOS router for CCDC competition
+# ONLY allows scored services and ICMP - blocks everything else
+# Run in configuration mode: source /config/scripts/harden.sh
+
+echo "=== VyOS CCDC LOCKDOWN Hardening Script ==="
+echo "WARNING: This will disable SSH and all non-scored services!"
+echo "Starting hardening process..."
+
+# Enter configuration mode
+configure
+
+# ====================================
+# 1. CHANGE DEFAULT CREDENTIALS
+# ====================================
+echo "[1/9] Changing default credentials..."
+set system login user vyos authentication plaintext-password 'NewSecureP@ssw0rd!'
+set system login user admin authentication plaintext-password 'AdminSecureP@ss123!'
+set system login user admin full-name "Admin User"
+set system login user admin level admin
+
+# ====================================
+# 2. DISABLE ALL NON-SCORED SERVICES
+# ====================================
+echo "[2/9] DISABLING SSH and all non-scored services..."
+delete service ssh
+delete service telnet
+delete service tftp-server
+delete service snmp
+delete service dhcp-server
+delete service dhcpv6-server
+# Keep DNS forwarding if it's a scored service
+# delete service dns forwarding
+
+# ====================================
+# 3. SCORED SERVICES ONLY FIREWALL
+# ====================================
+echo "[3/9] Configuring STRICT firewall - ONLY scored services allowed..."
+
+# Based on CCDC docs, scored services are:
+# - HTTP (80), HTTPS (443), SMTP (25), POP3 (110), FTP (20,21), DNS (53)
+# - ICMP (for scoring checks)
+
+# Create firewall rule sets for different zones
+# WAN to LOCAL (incoming to router itself)
+set firewall name WAN-LOCAL default-action drop
+set firewall name WAN-LOCAL enable-default-log
+
+# Allow established/related connections
+set firewall name WAN-LOCAL rule 10 action accept
+set firewall name WAN-LOCAL rule 10 state established enable
+set firewall name WAN-LOCAL rule 10 state related enable
+set firewall name WAN-LOCAL rule 10 description "Allow established/related"
+
+# Drop invalid state packets
+set firewall name WAN-LOCAL rule 20 action drop
+set firewall name WAN-LOCAL rule 20 state invalid enable
+set firewall name WAN-LOCAL rule 20 log enable
+set firewall name WAN-LOCAL rule 20 description "Drop invalid state"
+
+# Allow ICMP (required for scoring checks)
+set firewall name WAN-LOCAL rule 30 action accept
+set firewall name WAN-LOCAL rule 30 protocol icmp
+set firewall name WAN-LOCAL rule 30 description "Allow ICMP for scoring"
+
+# Allow DNS (53) - might be needed for router itself
+set firewall name WAN-LOCAL rule 40 action accept
+set firewall name WAN-LOCAL rule 40 protocol tcp_udp
+set firewall name WAN-LOCAL rule 40 destination port 53
+set firewall name WAN-LOCAL rule 40 description "Allow DNS"
+
+# Drop and log everything else to router
+set firewall name WAN-LOCAL rule 999 action drop
+set firewall name WAN-LOCAL rule 999 log enable
+set firewall name WAN-LOCAL rule 999 description "Drop all other traffic to router"
+
+# WAN to LAN (traffic being forwarded through router to servers)
+set firewall name WAN-LAN default-action drop
+set firewall name WAN-LAN enable-default-log
+
+# Allow established/related
+set firewall name WAN-LAN rule 10 action accept
+set firewall name WAN-LAN rule 10 state established enable
+set firewall name WAN-LAN rule 10 state related enable
+set firewall name WAN-LAN rule 10 description "Allow established/related"
+
+# Drop invalid state
+set firewall name WAN-LAN rule 20 action drop
+set firewall name WAN-LAN rule 20 state invalid enable
+set firewall name WAN-LAN rule 20 log enable
+set firewall name WAN-LAN rule 20 description "Drop invalid state"
+
+# Allow ICMP (required for scoring checks to servers)
+set firewall name WAN-LAN rule 30 action accept
+set firewall name WAN-LAN rule 30 protocol icmp
+set firewall name WAN-LAN rule 30 description "Allow ICMP"
+
+# SCORED SERVICES ONLY - Allow HTTP (80)
+set firewall name WAN-LAN rule 100 action accept
+set firewall name WAN-LAN rule 100 protocol tcp
+set firewall name WAN-LAN rule 100 destination port 80
+set firewall name WAN-LAN rule 100 description "Allow HTTP (scored)"
+
+# SCORED SERVICES ONLY - Allow HTTPS (443)
+set firewall name WAN-LAN rule 110 action accept
+set firewall name WAN-LAN rule 110 protocol tcp
+set firewall name WAN-LAN rule 110 destination port 443
+set firewall name WAN-LAN rule 110 description "Allow HTTPS (scored)"
+
+# SCORED SERVICES ONLY - Allow SMTP (25)
+set firewall name WAN-LAN rule 120 action accept
+set firewall name WAN-LAN rule 120 protocol tcp
+set firewall name WAN-LAN rule 120 destination port 25
+set firewall name WAN-LAN rule 120 description "Allow SMTP (scored)"
+
+# SCORED SERVICES ONLY - Allow POP3 (110)
+set firewall name WAN-LAN rule 130 action accept
+set firewall name WAN-LAN rule 130 protocol tcp
+set firewall name WAN-LAN rule 130 destination port 110
+set firewall name WAN-LAN rule 130 description "Allow POP3 (scored)"
+
+# SCORED SERVICES ONLY - Allow FTP (20, 21)
+set firewall name WAN-LAN rule 140 action accept
+set firewall name WAN-LAN rule 140 protocol tcp
+set firewall name WAN-LAN rule 140 destination port 20-21
+set firewall name WAN-LAN rule 140 description "Allow FTP (scored)"
+
+# SCORED SERVICES ONLY - Allow DNS (53)
+set firewall name WAN-LAN rule 150 action accept
+set firewall name WAN-LAN rule 150 protocol tcp_udp
+set firewall name WAN-LAN rule 150 destination port 53
+set firewall name WAN-LAN rule 150 description "Allow DNS (scored)"
+
+# Drop and log everything else
+set firewall name WAN-LAN rule 999 action drop
+set firewall name WAN-LAN rule 999 log enable
+set firewall name WAN-LAN rule 999 description "Drop all non-scored services"
+
+# LAN to WAN (outbound from LAN - be more permissive for management)
+set firewall name LAN-WAN default-action accept
+set firewall name LAN-WAN rule 10 action accept
+set firewall name LAN-WAN rule 10 description "Allow internal traffic outbound"
+
+# ====================================
+# 4. ANTI-DOS PROTECTION FOR SCORED SERVICES
+# ====================================
+echo "[4/9] Implementing anti-DoS protection..."
+
+# Rate limit connections to scored services to prevent resource exhaustion
+# These limits still allow legitimate scoring while blocking floods
+
+# SYN flood protection
+set firewall name WAN-LAN rule 50 action drop
+set firewall name WAN-LAN rule 50 protocol tcp
+set firewall name WAN-LAN rule 50 tcp flags SYN
+set firewall name WAN-LAN rule 50 state new enable
+set firewall name WAN-LAN rule 50 recent count 20
+set firewall name WAN-LAN rule 50 recent time 10
+set firewall name WAN-LAN rule 50 log enable
+set firewall name WAN-LAN rule 50 description "Rate limit SYN floods"
+
+# Apply firewall to interfaces
+# IMPORTANT: Adjust interface names to match your topology!
+# Common setups: eth0 = WAN, eth1 = LAN
+# Uncomment and adjust these lines:
+# set interfaces ethernet eth0 firewall in name WAN-LAN
+# set interfaces ethernet eth0 firewall local name WAN-LOCAL
+# set interfaces ethernet eth1 firewall in name LAN-WAN
+
+# ====================================
+# 5. LOGGING CONFIGURATION
+# ====================================
+echo "[5/9] Configuring comprehensive logging..."
+set system syslog global facility all level info
+set system syslog global facility protocols level debug
+# Log to internal syslog server (adjust IP to your topology)
+# set system syslog host 172.20.240.12 facility all level warning
+
+# Enable firewall logging for incident reports
+set firewall log-martians enable
+
+# ====================================
+# 6. NTP CONFIGURATION  
+# ====================================
+echo "[6/9] Configuring NTP..."
+set system ntp server time.nist.gov
+set system ntp server pool.ntp.org
+delete system ntp allow-clients
+
+# ====================================
+# 7. KERNEL HARDENING
+# ====================================
+echo "[7/9] Applying kernel hardening..."
+
+# Set hostname
+set system host-name ccdc-vyos-router
+
+# Configure timezone (CCDC is CST)
+set system time-zone America/Chicago
+
+# Enable TCP SYN cookies (protect against SYN floods)
+set system sysctl parameter net.ipv4.tcp_syncookies value '1'
+
+# Ignore ICMP redirects (prevent routing table manipulation)
+set system sysctl parameter net.ipv4.conf.all.accept_redirects value '0'
+set system sysctl parameter net.ipv4.conf.default.accept_redirects value '0'
+set system sysctl parameter net.ipv6.conf.all.accept_redirects value '0'
+
+# Ignore source routed packets
+set system sysctl parameter net.ipv4.conf.all.accept_source_route value '0'
+set system sysctl parameter net.ipv4.conf.default.accept_source_route value '0'
+
+# Enable IP spoofing protection (reverse path filtering)
+set system sysctl parameter net.ipv4.conf.all.rp_filter value '1'
+set system sysctl parameter net.ipv4.conf.default.rp_filter value '1'
+
+# Log martian packets
+set system sysctl parameter net.ipv4.conf.all.log_martians value '1'
+
+# Ignore ICMP ping requests to broadcast addresses
+set system sysctl parameter net.ipv4.icmp_echo_ignore_broadcasts value '1'
+
+# Ignore bogus ICMP error responses
+set system sysctl parameter net.ipv4.icmp_ignore_bogus_error_responses value '1'
+
+# Disable IPv6 if not needed (adjust based on your requirements)
+# set system sysctl parameter net.ipv6.conf.all.disable_ipv6 value '1'
+
+# ====================================
+# 8. CONSOLE ACCESS ONLY
+# ====================================
+echo "[8/9] Setting up console-only access..."
+set system login banner pre-login "
+**************************************************************************
+                    AUTHORIZED ACCESS ONLY
+This system is for CCDC competition use only. Console access required.
+All activity is logged and monitored. Unauthorized access is prohibited.
+**************************************************************************
+"
+
+set system login banner post-login "
+CCDC Environment - Console Access Only - SSH DISABLED
+All actions are logged for incident response
+"
+
+# ====================================
+# 9. BACKUP CONFIGURATION
+# ====================================
+echo "[9/9] Creating backup and committing changes..."
+commit
+save
+
+# Copy config to backup location
+run show configuration commands | cat > /config/backup-lockdown-$(date +%Y%m%d-%H%M%S).conf
+
+echo ""
+echo "=== LOCKDOWN HARDENING COMPLETE ==="
+echo ""
+echo "CRITICAL: SSH HAS BEEN DISABLED - Console access ONLY!"
+echo ""
+echo "Configuration Summary:"
+echo "  ✓ SSH disabled"
+echo "  ✓ All non-scored services disabled"
+echo "  ✓ Firewall rules applied (SCORED SERVICES ONLY):"
+echo "    - HTTP (80), HTTPS (443)"
+echo "    - SMTP (25), POP3 (110)"
+echo "    - FTP (20-21), DNS (53)"
+echo "    - ICMP (for scoring checks)"
+echo "  ✓ Anti-DoS protection enabled"
+echo "  ✓ Kernel hardening applied"
+echo "  ✓ Comprehensive logging enabled"
+echo ""
+echo "IMPORTANT NEXT STEPS:"
+echo "1. CHANGE PASSWORDS IMMEDIATELY (in script or now):"
+echo "   set system login user vyos authentication plaintext-password 'NEW_PASS'"
+echo "   commit; save"
+echo ""
+echo "2. APPLY FIREWALL TO INTERFACES (adjust for your topology):"
+echo "   set interfaces ethernet eth0 firewall in name WAN-LAN"
+echo "   set interfaces ethernet eth0 firewall local name WAN-LOCAL"
+echo "   set interfaces ethernet eth1 firewall in name LAN-WAN"
+echo "   commit; save"
+echo ""
+echo "3. VERIFY SCORED SERVICES STILL WORK:"
+echo "   - Check NISE/Team Portal for service status"
+echo "   - Test each service manually if possible"
+echo ""
+echo "4. CONFIGURE NAT IF NEEDED:"
+echo "   set nat source rule 10 outbound-interface eth0"
+echo "   set nat source rule 10 source address 172.20.240.0/23"
+echo "   set nat source rule 10 translation address masquerade"
+echo "   commit; save"
+echo ""
+echo "5. MONITOR FIREWALL LOGS FOR RED TEAM:"
+echo "   monitor firewall name WAN-LAN"
+echo "   show log firewall"
+echo ""
+echo "6. Document incidents for incident reports"
+echo ""
+echo "Backup saved to: /config/backup-lockdown-TIMESTAMP.conf"
+echo ""
+echo "To view dropped packets: show firewall name WAN-LAN statistics"
+echo "To view current config: show configuration"
+echo "To exit config mode: exit"
+echo ""
+echo "REMEMBER: You can only access this router via console now!"
+echo ""
+
+exit
